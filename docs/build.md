@@ -30,7 +30,7 @@ compiler with GCC 14 or later: `g++ -std=c++23 -O0 -w -Isrc -Ibuild/gen src/unit
 
 ## Other targets
 
-Targets: `x64-linux`, `a64-linux`, `a64-macos`, `x64-windows`, `wasm64-wasi`, `wasm32-wasi`. For example
+Targets: `x64-linux`, `a64-linux`, `a64-macos`, `x64-windows`, `x64-haiku`, `wasm64-wasi`, `wasm32-wasi`. For example
 `a64-linux`:
 
 ```sh
@@ -46,5 +46,5 @@ build/cross-$target $flags $defines -fsigned-char -Isrc -I$gen src/unity.cpp -o 
 `-fsigned-char` is needed for a compiler that runs on arm64 Linux: `build/a64-linux/ftlc` is `ftlc-a64-linux` of
 `checksums.txt`. With `target=a64-macos` (`-DFTL_ARCH_A64 -DFTL_OS_MACOS`, no `-fsigned-char`),
 `build/a64-macos/ftlc` is `ftlc-a64-macos` of `checksums.txt`. The other cross compilers take
-`-DFTL_ARCH_X64 -DFTL_OS_WINDOWS` (`x64-windows`), `-DFTL_ARCH_WASM64 -DFTL_OS_WASI` (`wasm64-wasi`) and
-`-DFTL_ARCH_WASM32 -DFTL_OS_WASI` (`wasm32-wasi`).
+`-DFTL_ARCH_X64 -DFTL_OS_WINDOWS` (`x64-windows`), `-DFTL_ARCH_X64 -DFTL_OS_HAIKU` (`x64-haiku`),
+`-DFTL_ARCH_WASM64 -DFTL_OS_WASI` (`wasm64-wasi`) and `-DFTL_ARCH_WASM32 -DFTL_OS_WASI` (`wasm32-wasi`).

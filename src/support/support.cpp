@@ -131,7 +131,11 @@ void pin_thread(const CpuMask& m) {
     static_cast<void>(m);
 #endif
 }
+#if defined(__HAIKU__)
+constexpr usize worker_stack = usize{32} << 20;
+#else
 constexpr usize worker_stack = usize{256} << 20;
+#endif
 void* pool_worker(void*) {
     set_stack_floor(worker_stack);
     alternate_signal_stack();
@@ -493,6 +497,7 @@ void stack_overflow(SrcLoc loc) {
     recover_jmp = nullptr;
     fatal(loc, "expressions or statements nested too deeply in this function (they exceed the compiler's stack)");
 }
+#if !defined(__HAIKU__)
 namespace {
 struct LargeStackCall {
     int (*fn)(void*);
@@ -507,6 +512,7 @@ void* large_stack_entry(void* p) {
     return nullptr;
 }
 }
+#endif
 void alternate_signal_stack() {
     stack_t ss{};
     ss.ss_size = usize{64} << 10;
@@ -517,6 +523,12 @@ void alternate_signal_stack() {
 #endif
 }
 int run_with_large_stack(usize bytes, int (*fn)(void*), void* arg) {
+#if defined(__HAIKU__)
+    // Haiku's main thread already gets MAX_USER_STACK_SIZE (64 MiB), and execve()
+    // requires calling from the main thread while single-threaded.
+    set_stack_floor(min(bytes, usize{64} << 20));
+    return fn(arg);
+#else
     LargeStackCall c{fn, arg, bytes, 0};
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -532,6 +544,7 @@ int run_with_large_stack(usize bytes, int (*fn)(void*), void* arg) {
     }
     pthread_join(t, nullptr);
     return c.result;
+#endif
 }
 
 Interner global_interner;

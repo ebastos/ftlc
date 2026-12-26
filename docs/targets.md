@@ -6,6 +6,7 @@
 | arm64 Linux | experimental; a released binary | [a64-linux](targets/a64-linux.md) |
 | macOS (Apple silicon) | experimental; a released binary | [a64-macos](targets/a64-macos.md) |
 | Windows (x64) | experimental; built from `src/` | [x64-windows](targets/x64-windows.md) |
+| Haiku (x86-64) | experimental; built from `src/` | [x64-haiku](targets/x64-haiku.md) |
 | WebAssembly (WASI) | experimental; built from `src/` | [wasm](targets/wasm.md) |
 
 Each target is its own compiler binary; there is no `-target` option. "Experimental" means it passes FTLC's tests

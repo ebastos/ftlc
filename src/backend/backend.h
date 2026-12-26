@@ -123,7 +123,7 @@ struct FuncDebug {
 };
 constexpr i32 no_var_off = INT32_MIN;
 
-#if defined(FTL_OS_WINDOWS)
+#if defined(FTL_OS_WINDOWS) || defined(FTL_OS_HAIKU)
 struct ImportLibrary {
     String dll;
     i32 table;
@@ -143,7 +143,7 @@ struct LinkImage {
     bool cxx = true;
     const char* input = nullptr;
     Vec<FuncDebug> funcs;
-#if defined(FTL_OS_WINDOWS)
+#if defined(FTL_OS_WINDOWS) || defined(FTL_OS_HAIKU)
     Vec<ImportLibrary> imports;
     Vec<Pair<String, u32>> exports;
 #endif

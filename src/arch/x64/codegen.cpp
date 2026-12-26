@@ -390,10 +390,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
     i32 canary_off_ = 0;
     bool wants_canary() const {
         if (!ssp_level_ || !ssp_fail_ || f_.name == "__ftl_ssp_init") return false;
-#if defined(FTL_OS_WINDOWS)
+#if defined(FTL_OS_WINDOWS) || defined(FTL_OS_HAIKU)
         if (f_.is_runtime
             && (f_.name == target_start_hook || f_.name == "__ftl_win_set_tcb" || f_.name == "__ftl_host_thread"
-                || f_.name == "__ftl_host_attach"))
+                || f_.name == "__ftl_host_attach" || f_.name == "__ftl_host_signal"))
             return false;
 #endif
         if (ssp_level_ == 3) return true;
@@ -1561,7 +1561,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (e != u) skip_[e->id] = Fold::Rmw;
     }
     void fold_tls_addresses() {
-        if (!has_tls_ || target_os_windows) return;
+        if (!has_tls_ || target_os_windows || target_os_haiku) return;
         auto only_accesses = [&](auto& self, Inst* a) -> bool {
             for (Inst* u : uses_[a->id]) {
                 if (u->ops[0] != a || (u->ops.size() > 1 && u->ops[1] == a)) return false;
@@ -2835,6 +2835,19 @@ class FuncGen : public FuncAlloc<FuncGen> {
         finish(i, RAX);
     }
 
+#if defined(FTL_OS_HAIKU)
+    void emit_haiku_tcb(Reg d) {
+        auto slot = find(mod_.globals, "__ftl_tls_slot", &Global::name);
+        if (slot == mod_.globals.end())
+            fatal("internal: x64: a thread-local object without __ftl_tls_slot in {}", codegen_fn);
+        i32 g = i32(slot - mod_.globals.begin());
+        MemRef mr;
+        mr.sym = g;
+        mr.m = Mem{NoReg, NoReg, 1, 0};
+        with_mem(mr, [&](const Mem& m) { a_.mov_rm(d, m, true); });
+        a_.rm({0x8B}, d, Mem{d, NoReg, 1, 0}, true, false, fs_prefix);
+    }
+#endif
     template <class F>
     void with_mem(const MemRef& mr, F&& emit_fn) {
         a_.last_abs_disp = SIZE_MAX;
@@ -3737,7 +3750,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         switch (k) {
             case AsmOp::Syscall:
                 if constexpr (!target_os_linux)
-                    fatal("the syscall instruction is not available on Windows (in {})", codegen_fn);
+                    fatal("the syscall instruction is not available on {} (in {})", os_info.name, codegen_fn);
                 a_.syscall();
                 return;
             case AsmOp::Isb:
@@ -3811,7 +3824,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 bytes({0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0});
                 a_.mov_rr(RBX, R11, true);
                 return;
-            case AsmOp::ThreadPtr: a_.rm({0x8B}, RAX, tcb_self, true, false, tcb_prefix); return;
+            case AsmOp::ThreadPtr:
+#if defined(FTL_OS_HAIKU)
+                emit_haiku_tcb(RAX);
+#else
+                a_.rm({0x8B}, RAX, tcb_self, true, false, tcb_prefix);
+#endif
+                return;
             case AsmOp::ReturnAddr: a_.mov_rm(RAX, frame_mem(8), true); return;
             case AsmOp::Fenv: {
                 static constexpr u8 enc[8][3] = {{0x0F, 0xAE, 0x1F}, {0x0F, 0xAE, 0x17}, {0xD9, 0x3F, 0x90},
@@ -4774,7 +4793,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
         grow_frame(i32(frame_size_));
         if (ssp_) {
+#if defined(FTL_OS_HAIKU)
+            emit_haiku_tcb(R11);
+            a_.mov_rm(R11, Mem{R11, NoReg, 1, 0x28}, true);
+#else
             a_.rm({0x8B}, R11, tcb_canary, true, false, tcb_prefix);
+#endif
             a_.mov_mr(frame_mem(canary_off_), R11, 8);
         }
         if (dbg_) [[unlikely]] cfi_frame(true);
@@ -4805,8 +4829,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     void leave_frame() {
         if (ssp_) {
+#if defined(FTL_OS_HAIKU)
+            emit_haiku_tcb(R11);
+            a_.mov_rm(R11, Mem{R11, NoReg, 1, 0x28}, true);
+            a_.rm({0x33}, R11, frame_mem(canary_off_), true);
+#else
             a_.mov_rm(R11, frame_mem(canary_off_), true);
             a_.rm({0x33}, R11, tcb_canary, true, false, tcb_prefix);
+#endif
             out_.calls.push_back({a_.jcc(CNE), ssp_fail_});
         }
         if (omit_fp_) {
@@ -6626,7 +6656,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
         switch (i->op) {
             case Op::GlobalAddr: {
                 Reg d = dest(i, STmp);
+#if defined(FTL_OS_HAIKU)
+                emit_haiku_tcb(d);
+#else
                 a_.rm({0x8B}, d, tcb_self, true, false, tcb_prefix);
+#endif
                 a_.rr({0x81}, 0, d, true);
                 out_.abs.push_back({u32(a_.here()), i32(i->imm), 0, false, true});
                 a_.u32le(0);
@@ -7756,6 +7790,88 @@ void emit_memmove_kernel(FuncCode& out, bool avx, Function* memcpy_fn) {
 
 #if defined(FTL_OS_WINDOWS)
 #include "arch/x64/win64.h"
+#elif defined(FTL_OS_HAIKU)
+void haiku_host_entries(const Module& m, FuncCode& out) {
+    bool threads = find_function(m, "__ftl_clone") != nullptr;
+    Function* sig = find_function(m, "__ftl_host_signal");
+    Function* th = find_function(m, "__ftl_host_thread");
+    Function* tm = find_function(m, "__ftl_thread_main");
+    if (!sig || (threads && (!th || !tm)))
+        fatal("internal: x64: the optimizer dropped a function __ftl_host_entry calls");
+    // which == 0 -> signal trampoline, which == 1 -> pthread start trampoline
+    usize lea[2];
+    for (int k = 0; k < 2; ++k) {
+        for (u8 b : {u8{0x83}, u8{0xFF}, u8(k), u8{0x75}, u8{0x08}, u8{0x48}, u8{0x8D}, u8{0x05}})
+            out.a.byte(b);
+        lea[k] = out.a.pos();
+        out.a.u32le(0), out.a.byte(0xC3);
+    }
+    out.a.ud2();
+    // [0] signal handler: (int sig, siginfo_t* info, void* uc) in rdi, rsi, rdx
+    out.a.patch32(lea[0], u32(out.a.pos() - lea[0] - 4));
+    out.a.push(RBP);
+    out.a.mov_rr(RBP, RSP, true);
+    out.calls.push_back({out.a.call(), sig});
+    out.a.pop(RBP);
+    out.a.ret();
+    // [1] thread start: void* entry(void* t) in rdi
+    out.a.patch32(lea[1], u32(out.a.pos() - lea[1] - 4));
+    if (threads) {
+        out.a.push(RBX);
+        out.a.mov_rr(RBX, RDI, true);
+        out.calls.push_back({out.a.call(), th});
+        out.a.mov_rr(RDI, RBX, true);
+        out.calls.push_back({out.a.call(), tm});
+    }
+    out.a.ud2();
+}
+
+void append_haiku_thunks(Image& img, IR::Module& m) {
+    UnorderedMap<String, usize> libraries;
+    auto add = [&](const String& so) {
+        auto [it, fresh] = libraries.emplace(so, img.link.imports.size());
+        if (fresh) img.link.imports.push_back({so, -1, {}});
+        return it->second;
+    };
+    add("libroot.so");
+    usize n = img.link.relocs.size();
+    for (usize k = 0; k < n; ++k) {
+        Function* f = img.link.relocs[k].func;
+        if (img.link.relocs[k].kind != RelocKind::CallRel32 || !f->undefined || f->text_pos >= 0) continue;
+        String so, name;
+        if (auto it = m.host_imports.find(f); it != m.host_imports.end())
+            so = it->second.first, name = it->second.second;
+        else
+            for (const HostPrefix& p : target_host_prefixes)
+                if (f->name.starts_with(p.prefix)) so = String(p.module), name = f->name.substr(p.prefix.size());
+        if (so.empty()) continue;
+        if (so == "env") so = String(target_host_prefixes[0].module);
+        while (img.a.pos() % 8) img.a.byte(0xCC);
+        f->text_pos = i64(img.a.pos());
+        usize lib_idx = add(so);
+        ImportLibrary& lib = img.link.imports[lib_idx];
+        usize slot = lib.names.size();
+        lib.names.push_back(name);
+        // xor eax, eax (safe for variadic C functions like openat/fcntl/ioctl); jmp qword ptr [rip + got_slot]
+        img.a.byte(0x31), img.a.byte(0xC0);
+        img.a.byte(0xFF), img.a.byte(0x25);
+        usize at = img.a.pos();
+        img.a.u32le(0);
+        img.link.relocs.push_back({static_cast<u32>(at), RelocKind::Rel32, false, -2 - i32(lib_idx), i64(8 * slot)});
+    }
+    for (ImportLibrary& lib : img.link.imports) {
+        IR::Global g;
+        g.name = "__ftl_imports", g.size = u32(8 * max<usize>(lib.names.size(), 1)), g.align = 8, g.zero = false;
+        g.data.assign(g.size, 0);
+        lib.table = i32(m.globals.size());
+        m.globals.push_back(std::move(g));
+    }
+    for (Reloc& r : img.link.relocs)
+        if (r.kind == RelocKind::Rel32 && r.index <= -2 && !r.is_string)
+            r.index = img.link.imports[-2 - r.index].table;
+    for (const auto& [f, name] : m.host_exports)
+        if (f->text_pos >= 0) img.link.exports.push_back({name, u32(f->text_pos)});
+}
 #endif
 
 void generate(Function* f, const Module& m, const CodegenOptions& opts, FuncCode& out) {
@@ -7768,7 +7884,7 @@ void generate(Function* f, const Module& m, const CodegenOptions& opts, FuncCode
             0x1F, 0x48, 0x8B, 0x6F, 0x08, 0x4C, 0x8B, 0x67, 0x10, 0x4C, 0x8B, 0x6F, 0x18, 0x4C, 0x8B, 0x77, 0x20, 0x4C,
             0x8B, 0x7F, 0x28, 0x48, 0x8B, 0x67, 0x30, 0xFF, 0x67, 0x38};
         if (f->name == "sigsetjmp"
-            && target_os_windows) {
+            && (target_os_windows || target_os_haiku)) {
             for (u8 b :
                  {0x48, 0x63, 0xC6, 0x48, 0x89, 0x47, 0x40,
                   0x85, 0xF6, 0x74, 0x07, 0x57})
@@ -7808,8 +7924,10 @@ void generate(Function* f, const Module& m, const CodegenOptions& opts, FuncCode
         host_call(out.a, args, Ty::I64, false);
         return;
     }
+#elif defined(FTL_OS_HAIKU)
+    if (f->is_runtime && f->name == "__ftl_host_entry") return haiku_host_entries(m, out);
 #endif
-    if (f->is_runtime && f->name == "__ftl_sig_tramp" && !target_os_windows) {
+    if (f->is_runtime && f->name == "__ftl_sig_tramp" && target_os_linux) {
         for (u8 b : {0x48, 0x8D, 0x05, 0, 0, 0, 0,
                      0x48, 0x85, 0xFF,
                      0x74, 0x05,
@@ -7861,7 +7979,7 @@ void generate(Function* f, const Module& m, const CodegenOptions& opts, FuncCode
         out.a.byte(0xFF), out.a.byte(0xE2);
         return;
     }
-    if (f->is_runtime && !target_os_windows && (f->name == "__ftl_clone" || f->name == "__ftl_spawn_clone")) {
+    if (f->is_runtime && target_os_linux && (f->name == "__ftl_clone" || f->name == "__ftl_spawn_clone")) {
         const char* child = f->name == "__ftl_clone" ? "__ftl_thread_main" : "__ftl_spawn_child";
         for (u8 b : {0x49, 0x89, 0xCA, 0xB8, 0x38, 0, 0, 0, 0x0F, 0x05, 0x48, 0x85, 0xC0, 0x75, 0x0C, 0x31, 0xED,
                      0x4C, 0x89, 0xCF})
@@ -8062,6 +8180,38 @@ static void emit_start(Image& img, const Module& m, bool stack_protector) {
         img.a.mov_rm(RDI, Mem{RAX, NoReg, 1, 0}, false);
         img.a.mov_rm(RSI, Mem{RAX, NoReg, 1, 8}, true);
         img.a.mov_rm(RDX, Mem{RAX, NoReg, 1, 16}, true);
+        if (m.main) img.add_call(img.a.call(), m.main);
+        img.a.mov_rr(RDI, RAX, false);
+        img.add_call(img.a.call(), exit_fn);
+        return img.a.ud2();
+    }
+    if constexpr (target_os_haiku) {
+        // Haiku runtime_loader invokes _start(int argc, char** argv, char** envp) via SysV call (rsp % 16 == 8).
+        img.a.alu_rr(Alu::Xor, RBP, RBP, false);
+        img.a.push(R12);
+        img.a.push(R13);
+        img.a.push(R14);
+        img.a.mov_rr(R12, RDI, true);
+        img.a.mov_rr(R13, RSI, true);
+        img.a.mov_rr(R14, RDX, true);
+        for (usize g = 0; g < m.globals.size(); ++g)
+            if (m.globals[g].name == "environ" || m.globals[g].name == "__ftl_envp") {
+                img.a.last_abs_disp = SIZE_MAX;
+                img.a.mov_mr(Mem{NoReg, NoReg, 1, 0}, R14, 8);
+                img.add_abs({u32(img.a.last_abs_disp), i32(g), 0, false});
+            }
+        // __ftl_host_init(&__ftl_tcb, argc, argv)
+        img.a.byte(0xBF);
+        img.add_abs({u32(img.a.pos()), img.link.tcb, 0, false});
+        img.a.u32le(0);
+        img.a.mov_rr(RSI, R12, false);
+        img.a.mov_rr(RDX, R13, true);
+        img.add_call(img.a.call(), find_function(m, target_start_hook.data()));
+        if (stack_protector)
+            if (Function* f = find_function(m, "__ftl_ssp_init")) img.add_call(img.a.call(), f);
+        img.a.mov_rr(RDI, R12, false);
+        img.a.mov_rr(RSI, R13, true);
+        img.a.mov_rr(RDX, R14, true);
         if (m.main) img.add_call(img.a.call(), m.main);
         img.a.mov_rr(RDI, RAX, false);
         img.add_call(img.a.call(), exit_fn);
@@ -8767,6 +8917,8 @@ void Executable::write(const char* path) {
     }
 #if defined(FTL_OS_WINDOWS)
     append_host_thunks(img, m);
+#elif defined(FTL_OS_HAIKU)
+    append_haiku_thunks(img, m);
 #endif
     img.link.code = img.a.code.data(), img.link.code_size = img.a.code.size();
     write_executable(path, img.link, m);

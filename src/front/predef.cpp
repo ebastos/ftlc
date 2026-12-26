@@ -453,6 +453,13 @@ __SIZEOF_LONG_DOUBLE__ 8
 __BIGGEST_ALIGNMENT__ 8
 )";
 static const char os_int_macro[] = "__APPLE__";
+#elif defined(FTL_OS_HAIKU)
+static const char os_macros[] = R"(__unix__ 1
+__unix 1
+__ELF__ 1
+__ftl_host_os__ 1
+)";
+static const char os_int_macro[] = "__HAIKU__";
 #endif
 static const char* const gnu_lang_macro_names[] = {"__GNUC_STDC_INLINE__", "__GNUG__", "__EXCEPTIONS", "__NO_INLINE__"};
 }

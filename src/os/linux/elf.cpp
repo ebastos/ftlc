@@ -10,9 +10,36 @@ using namespace IR;
 namespace {
 
 constexpr u64 image_base = 0x400000;
-constexpr u32 elf_headers_size = 64 + 4 * 56;
+constexpr u32 elf_headers_size = 64 + (target_os_haiku ? 5 : 4) * 56;
 constexpr usize text_offset = target_os_windows ? os_info.max_page : (elf_headers_size + 15) & ~usize(15);
 constexpr u64 page = os_info.max_page;
+
+#if defined(FTL_OS_HAIKU)
+u32 haiku_elf_hash(StringView s) {
+    u32 h = 0;
+    for (char c : s) {
+        h = (h << 4) + u8(c);
+        u32 g = h & 0xf0000000u;
+        if (g) h ^= g >> 24;
+        h &= ~g;
+    }
+    return h;
+}
+u16 haiku_libroot_ver(StringView name) {
+    // 2: LIBROOT_1_ALPHA1, 3: LIBROOT_1_ALPHA4, 4: LIBROOT_1_ALPHA5, 5: LIBROOT_1_BETA3
+    if (name == "fstat" || name == "lstat" || name == "stat") return 2;
+    if (name == "clock" || name == "pselect" || name == "pthread_sigmask" || name == "sigaction"
+        || name == "sigaddset" || name == "sigdelset" || name == "sigemptyset" || name == "sigfillset"
+        || name == "sighold" || name == "sigignore" || name == "siginterrupt" || name == "sigismember"
+        || name == "signal" || name == "sigpause" || name == "sigpending" || name == "sigprocmask"
+        || name == "sigrelse" || name == "sigset" || name == "sigsuspend" || name == "sigwait"
+        || name == "sysconf" || name == "times")
+        return 3;
+    if (name == "find_directory") return 4;
+    if (name == "getrusage") return 5;
+    return 1;
+}
+#endif
 
 struct SymbolData {
     usize text_off, data_off, data_size, bss_end;
@@ -190,6 +217,16 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         prefault(data.data(), bytes);
     }
     Vec<u64> str_addr(m.strings.size(), 0), glob_addr(m.globals.size(), 0);
+#if defined(FTL_OS_HAIKU)
+    struct HaikuRela { usize lib; usize slot; u32 sym; };
+    Vec<HaikuRela> haiku_relas;
+    Vec<u32> haiku_needed;
+    u64 haiku_dynstr_addr = 0, haiku_dynsym_addr = 0, haiku_hash_addr = 0, haiku_versym_addr = 0,
+        haiku_verneed_addr = 0, haiku_rela_addr = 0;
+    usize haiku_dynstr_size = 0, haiku_rela_ro_off = 0, haiku_rela_size = 0;
+    usize haiku_dyn_data_off = 0, haiku_dyn_size = 0;
+    u64 haiku_dyn_addr = 0;
+#endif
     UnorderedMap<StringView, u64> pooled;
     for (usize i = 0; i < m.strings.size(); ++i) {
         if (!str_live[i]) continue;
@@ -201,6 +238,85 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     }
     for (bool read_only : {true, false}) {
         if (!read_only) {
+#if defined(FTL_OS_HAIKU)
+            auto align_ro = [&](usize a) {
+                while ((ro_addr + ro.size()) % a) ro.push_back(0);
+            };
+            auto put_ro = [&](auto... v) {
+                auto one = [&](auto x) {
+                    const u8* p = reinterpret_cast<const u8*>(&x);
+                    ro.insert(ro.end(), p, p + sizeof x);
+                };
+                (one(v), ...);
+            };
+            align_ro(4);
+            u64 ver_addr = ro_addr + ro.size();
+            put_ro(u32{0x00000a01}); // B_HAIKU_VERSION
+            u64 abi_addr = ro_addr + ro.size();
+            put_ro(u32{0x00040000}); // B_HAIKU_ABI_GCC_4
+            String dynstr(1, '\0');
+            auto add_str = [&](StringView s) {
+                u32 at = u32(dynstr.size());
+                dynstr += s;
+                dynstr += '\0';
+                return at;
+            };
+            for (const ImportLibrary& lib : img.imports) haiku_needed.push_back(add_str(lib.dll));
+            static constexpr StringView ver_names[4] = {
+                "LIBROOT_1_ALPHA1", "LIBROOT_1_ALPHA4", "LIBROOT_1_ALPHA5", "LIBROOT_1_BETA3"
+            };
+            u32 ver_str_off[4];
+            for (int k = 0; k < 4; ++k) ver_str_off[k] = add_str(ver_names[k]);
+            struct DynSym { u32 name_off; StringView name; u8 info; u16 shndx; u64 value; u64 size; u16 ver; };
+            Vec<DynSym> dsyms;
+            dsyms.push_back({0, "", 0, 0, 0, 0, 0});
+            dsyms.push_back({add_str("_gSharedObjectHaikuVersion"), "_gSharedObjectHaikuVersion", 0x11, 1, ver_addr, 4, 1});
+            dsyms.push_back({add_str("_gSharedObjectHaikuABI"), "_gSharedObjectHaikuABI", 0x11, 1, abi_addr, 4, 1});
+            for (const auto& [name, off] : img.exports)
+                dsyms.push_back({add_str(name), name, 0x12, 1, image_base + text_off + off, 0, 1});
+            for (usize li = 0; li < img.imports.size(); ++li) {
+                const ImportLibrary& lib = img.imports[li];
+                bool is_libroot = lib.dll == "libroot.so";
+                for (usize si = 0; si < lib.names.size(); ++si) {
+                    const String& name = lib.names[si];
+                    u32 idx = u32(dsyms.size());
+                    u16 ver = is_libroot ? haiku_libroot_ver(name) : u16{1};
+                    dsyms.push_back({add_str(name), name, 0x12, 0, 0, 0, ver});
+                    haiku_relas.push_back({li, si, idx});
+                }
+            }
+            haiku_dynstr_addr = ro_addr + ro.size();
+            haiku_dynstr_size = dynstr.size();
+            ro.insert(ro.end(), dynstr.begin(), dynstr.end());
+            align_ro(8);
+            haiku_dynsym_addr = ro_addr + ro.size();
+            for (const DynSym& s : dsyms) put_ro(s.name_off, s.info, u8{0}, s.shndx, s.value, s.size);
+            align_ro(4);
+            haiku_hash_addr = ro_addr + ro.size();
+            u32 nsym = u32(dsyms.size()), nbucket = max<u32>(1, nsym);
+            Vec<u32> buckets(nbucket, 0), chains(nsym, 0);
+            for (u32 i = 1; i < nsym; ++i) {
+                u32 b = haiku_elf_hash(dsyms[i].name) % nbucket;
+                chains[i] = buckets[b];
+                buckets[b] = i;
+            }
+            put_ro(nbucket, nsym);
+            for (u32 v : buckets) put_ro(v);
+            for (u32 v : chains) put_ro(v);
+            align_ro(2);
+            haiku_versym_addr = ro_addr + ro.size();
+            for (const DynSym& s : dsyms) put_ro(s.ver);
+            align_ro(4);
+            haiku_verneed_addr = ro_addr + ro.size();
+            put_ro(u16{1}, u16{4}, haiku_needed[0], u32{16}, u32{0});
+            for (int k = 0; k < 4; ++k)
+                put_ro(haiku_elf_hash(ver_names[k]), u16{0}, u16(2 + k), ver_str_off[k], u32(k < 3 ? 16 : 0));
+            align_ro(8);
+            haiku_rela_ro_off = ro.size();
+            haiku_rela_addr = ro_addr + haiku_rela_ro_off;
+            haiku_rela_size = haiku_relas.size() * 24;
+            ro.resize(ro.size() + haiku_rela_size, 0);
+#endif
             data_off = (ro_off + ro.size() + 15) & ~usize(15);
             data_addr = next_segment(ro_addr + ro.size(), data_off);
         }
@@ -246,6 +362,44 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     std::memcpy(data.data() + (tcb_addr - data_addr), &tcb_addr, 8);
     u64 tls_image = data_addr + data.size() - (tls_size - tls_init);
     data.resize(data.size() + tls_init, 0);
+#if defined(FTL_OS_HAIKU)
+    // Fill .rela.dyn with resolved GOT addresses and emit .dynamic before .bss.
+    for (usize k = 0; k < haiku_relas.size(); ++k) {
+        const HaikuRela& hr = haiku_relas[k];
+        u64 r_offset = glob_addr[img.imports[hr.lib].table] + 8 * hr.slot;
+        u64 r_info = (u64(hr.sym) << 32) | 6u; // R_X86_64_GLOB_DAT
+        i64 r_addend = 0;
+        u8* p = ro.data() + haiku_rela_ro_off + 24 * k;
+        std::memcpy(p, &r_offset, 8);
+        std::memcpy(p + 8, &r_info, 8);
+        std::memcpy(p + 16, &r_addend, 8);
+    }
+    align_data(8);
+    haiku_dyn_data_off = data.size();
+    haiku_dyn_addr = data_addr + haiku_dyn_data_off;
+    auto put_dyn = [&](u64 tag, u64 val) {
+        const u8* p = reinterpret_cast<const u8*>(&tag);
+        data.insert(data.end(), p, p + 8);
+        p = reinterpret_cast<const u8*>(&val);
+        data.insert(data.end(), p, p + 8);
+    };
+    for (u32 off : haiku_needed) put_dyn(1 /* DT_NEEDED */, off);
+    put_dyn(4 /* DT_HASH */, haiku_hash_addr);
+    put_dyn(5 /* DT_STRTAB */, haiku_dynstr_addr);
+    put_dyn(6 /* DT_SYMTAB */, haiku_dynsym_addr);
+    put_dyn(10 /* DT_STRSZ */, haiku_dynstr_size);
+    put_dyn(11 /* DT_SYMENT */, 24);
+    if (haiku_rela_size) {
+        put_dyn(7 /* DT_RELA */, haiku_rela_addr);
+        put_dyn(8 /* DT_RELASZ */, haiku_rela_size);
+        put_dyn(9 /* DT_RELAENT */, 24);
+    }
+    put_dyn(0x6ffffff0u /* DT_VERSYM */, haiku_versym_addr);
+    put_dyn(0x6ffffffeu /* DT_VERNEED */, haiku_verneed_addr);
+    put_dyn(0x6fffffffu /* DT_VERNEEDNUM */, 1);
+    put_dyn(0 /* DT_NULL */, 0);
+    haiku_dyn_size = data.size() - haiku_dyn_data_off;
+#endif
     usize bss = data.size();
     for (int big = 0; big < 2; ++big)
         for (usize i = 0; i < m.globals.size(); ++i) {
@@ -377,7 +531,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     const u8 ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
     std::memcpy(out.data(), ident, 16);
     put(16, u16{2}, u16{arch_info.elf_machine}, u32{1}, u64{image_base + text_off}, u64{64});
-    put(52, u16{64}, u16{56}, u16{4});
+    put(52, u16{64}, u16{56}, u16{target_os_haiku ? 5 : 4});
     constexpr u32 pt_load = 1, pt_gnu_stack = 0x6474e551, pf_x = 1, pf_w = 2, pf_r = 4;
     usize ph = 64;
     auto segment = [&](u32 type, u32 flags, u64 off, u64 addr, u64 file_size, u64 mem_size, u64 align) {
@@ -387,6 +541,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     segment(pt_load, pf_r | pf_x, 0, image_base, text_end, text_end, page);
     segment(pt_load, pf_r, ro_off, ro_addr, ro.size(), ro.size(), page);
     segment(pt_load, pf_r | pf_w, data_off, data_addr, data.size(), max<usize>(bss, 1), page);
+#if defined(FTL_OS_HAIKU)
+    segment(2 /* PT_DYNAMIC */, pf_r | pf_w, data_off + haiku_dyn_data_off, haiku_dyn_addr, haiku_dyn_size, haiku_dyn_size, 8);
+#endif
     segment(pt_gnu_stack, pf_r | pf_w, 0, 0, 0, 0, 16);
     if (syms)
         append_symbols(out, tail, data_off + data.size(), img, m,

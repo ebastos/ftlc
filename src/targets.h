@@ -10,7 +10,8 @@
 #if !defined(FTL_ARCH_X64) && !defined(FTL_ARCH_A64) && !defined(FTL_ARCH_WASM)
 #define FTL_ARCH_X64 1
 #endif
-#if !defined(FTL_OS_LINUX) && !defined(FTL_OS_WASI) && !defined(FTL_OS_MACOS) && !defined(FTL_OS_WINDOWS)
+#if !defined(FTL_OS_LINUX) && !defined(FTL_OS_WASI) && !defined(FTL_OS_MACOS) && !defined(FTL_OS_WINDOWS) \
+    && !defined(FTL_OS_HAIKU)
 #define FTL_OS_LINUX 1
 #endif
 
@@ -54,6 +55,8 @@ inline constexpr OsInfo os_info{"windows", 0x1000u};
 inline constexpr OsInfo os_info{"wasi", 0x10000u};
 #elif defined(FTL_OS_MACOS)
 inline constexpr OsInfo os_info{"macos", 0x4000u};
+#elif defined(FTL_OS_HAIKU)
+inline constexpr OsInfo os_info{"haiku", 0x1000u};
 #endif
 
 struct HostPrefix {
@@ -81,6 +84,14 @@ inline constexpr HostPrefix target_host_prefixes[] = {{"__darwin_", "/usr/lib/li
 };
 //@end
 inline constexpr StringView target_start_hook = "__ftl_host_init";
+#elif defined(FTL_OS_HAIKU)
+//@names-reported
+inline constexpr HostPrefix target_host_prefixes[] = {
+    {"__haiku_", "libroot.so"},
+    {"__hnet_", "libnetwork.so"},
+};
+//@end
+inline constexpr StringView target_start_hook = "__ftl_host_init";
 #else
 inline constexpr bool target_host_function(StringView) { return false; }
 inline constexpr StringView target_start_hook = "";
@@ -100,18 +111,21 @@ constexpr T per_arch(T x64, T a64, T wasm) {
     return arch_info.arch == Arch::X64 ? x64 : arch_info.arch == Arch::A64 ? a64 : wasm;
 }
 inline constexpr bool target_os_linux = os_info.name == "linux", target_os_macos = os_info.name == "macos",
-                      target_os_windows = os_info.name == "windows";
-inline constexpr bool target_os_unix = target_os_linux || target_os_macos || target_os_windows;
+                      target_os_windows = os_info.name == "windows", target_os_haiku = os_info.name == "haiku";
+inline constexpr bool target_os_unix = target_os_linux || target_os_macos || target_os_windows || target_os_haiku;
 inline constexpr bool host_is_experimental = !(target_is_x64 && target_os_linux);
 inline constexpr const char* experimental_host_name = !host_is_experimental ? ""
                                                       : target_os_macos     ? "macOS (Apple silicon)"
                                                       : target_os_windows   ? "Windows x64"
+                                                      : target_os_haiku     ? "Haiku x64"
                                                       : target_os_linux     ? "arm64 Linux"
                                                                             : "WebAssembly";
 #if defined(__APPLE__)
 inline constexpr bool target_runs_here = target_os_macos;
 #elif defined(__ftl_windows__)
 inline constexpr bool target_runs_here = target_os_windows;
+#elif defined(__HAIKU__)
+inline constexpr bool target_runs_here = target_os_haiku;
 #else
 inline constexpr bool target_runs_here = target_os_linux;
 #endif

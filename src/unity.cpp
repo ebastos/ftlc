@@ -109,7 +109,7 @@
 #include "arch/wasm/locals.cpp"
 #include "arch/wasm/codegen.cpp"
 #endif
-#if defined(FTL_OS_LINUX) || defined(FTL_OS_WINDOWS)
+#if defined(FTL_OS_LINUX) || defined(FTL_OS_WINDOWS) || defined(FTL_OS_HAIKU)
 #include "os/dwarf.cpp"
 #include "os/linux/elf.cpp"
 #elif defined(FTL_OS_WASI)
